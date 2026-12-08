@@ -52,6 +52,15 @@ type Handler interface {
 	// May block for the duration of the trim; callers run it off the agent's
 	// main goroutine.
 	TrimVault(timeout time.Duration) error
+	// TrimmableBytes estimates how much of what the underlying storage
+	// holds for the vault is blocks the vault filesystem has already freed,
+	// i.e. what TrimVault could give back, and returns it with the size of
+	// the vault filesystem. Both are 0 where TrimVault is a no-op. The
+	// estimate is the storage-side usage minus the filesystem-side usage, so
+	// it can overstate what a trim reclaims when the storage allocates in
+	// units larger than the filesystem block. It reads two counters and does
+	// not scan.
+	TrimmableBytes() (trimmable, vaultSize uint64, err error)
 }
 
 // GetHandler returns Handler implementation for the current persist type

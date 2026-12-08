@@ -24,6 +24,14 @@ func TestFstrimBinaryExists(t *testing.T) {
 	assert.NoError(t, err, "fstrim must be present on PATH; TrimVault will fail without it")
 }
 
+func TestTrimmableFromUsage(t *testing.T) {
+	assert.Equal(t, uint64(0), trimmableFromUsage(0, 0))
+	assert.Equal(t, uint64(0), trimmableFromUsage(100, 100))
+	assert.Equal(t, uint64(900), trimmableFromUsage(1000, 100))
+	// ext4 grew between the two reads
+	assert.Equal(t, uint64(0), trimmableFromUsage(100, 1000))
+}
+
 // TestVaultNeedsZvolMigration covers the decision that drives whether a
 // just-unlocked ZFS vault is migrated from the EVE-kvm filesystem layout to
 // the EVE-k zvol layout. Migration is needed only on EVE-k when the existing

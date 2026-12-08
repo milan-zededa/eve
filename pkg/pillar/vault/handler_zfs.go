@@ -1085,6 +1085,44 @@ func (h *ZFSHandler) TrimVault(timeout time.Duration) error {
 	return nil
 }
 
+// TrimmableBytes estimates the ghost blocks TrimVault would reclaim: what the
+// vault zvol holds in ZFS minus what ext4 says it uses, returned with the size
+// of the ext4 filesystem. Both are 0 when the vault is not an EVE-k zvol.
+func (h *ZFSHandler) TrimmableBytes() (uint64, uint64, error) {
+	if !base.IsHVTypeKube() {
+		return 0, 0, nil
+	}
+	isZvol, err := zfs.IsDatasetTypeZvol(types.SealedDataset)
+	if err != nil {
+		return 0, 0, fmt.Errorf("vault dataset type: %w", err)
+	}
+	if !isZvol {
+		return 0, 0, nil
+	}
+	logicalUsed, err := zfs.GetDatasetLogicalUsedBytes(types.SealedDataset)
+	if err != nil {
+		return 0, 0, err
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs("/"+types.SealedDataset, &st); err != nil {
+		return 0, 0, fmt.Errorf("statfs /%s: %w", types.SealedDataset, err)
+	}
+	bsize := uint64(st.Bsize)
+	vaultSize := st.Blocks * bsize
+	fsUsed := (st.Blocks - st.Bfree) * bsize
+	return trimmableFromUsage(logicalUsed, fsUsed), vaultSize, nil
+}
+
+// trimmableFromUsage is the difference between the storage-side and the
+// filesystem-side usage. The two are read at slightly different moments, so a
+// filesystem that grew in between yields a negative difference, reported as 0.
+func trimmableFromUsage(logicalUsed, fsUsed uint64) uint64 {
+	if logicalUsed <= fsUsed {
+		return 0
+	}
+	return logicalUsed - fsUsed
+}
+
 // MountVaultZvol Wrapper with wait for device
 func MountVaultZvol(log *base.LogObject, datasetPath string) error {
 	devPath := zfs.GetZvolPath(datasetPath)
