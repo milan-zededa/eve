@@ -127,6 +127,43 @@ Set `timer.vault.trim.cron` to an empty string to disable the
 scheduled fstrim. The boot-time fstrim always runs regardless of this
 setting.
 
+#### Trim on demand
+
+Large deletions between two scheduled trims, such as a nightly snapshot
+purge of a multi-terabyte volume, can leave more freed-but-untrimmed
+blocks than the disk has left unprovisioned. EVE then reports no remaining
+space and the device enters maintenance mode with the reason
+`LOW_DISK_SPACE` although most of the disk is free. To avoid this
+`vaultmgr` also starts a vault fstrim by itself, once a minute checking:
+
+- `volumemgr` publishes `SpaceHeadroom` in `VolumeMgrStatus`: the space
+  that is neither provisioned to volumes nor reserved for EVE.
+- `vaultmgr` estimates the freed-but-untrimmed blocks as the `logicalused`
+  of the vault zvol minus the space ext4 reports as used. This reads two
+  counters and does not scan the disk.
+- A trim starts when the estimate is within
+  `storage.vault.trim.headroom.margin.percent` of the vault size of using
+  up the headroom, and is at least `storage.vault.trim.min.percent` of the
+  vault size.
+
+Trims never overlap, and one is not started less than
+`timer.vault.trim.pressure.interval` after the previous one finished. The
+estimate can include blocks that no trim can free, because ZFS frees whole
+blocks and ext4 may have freed only part of one. So after a successful trim
+the next one waits until the estimate has grown by `min.percent` beyond
+what the trim left.
+
+| Config key | Default | Effect |
+| --- | --- | --- |
+| `timer.vault.trim.pressure.interval` | `3600` | Minimum seconds between trims; `0` disables trim on demand |
+| `storage.vault.trim.min.percent` | `5` | Smallest estimate, in percent of the vault, worth a trim |
+| `storage.vault.trim.headroom.margin.percent` | `5` | How close to the headroom, in percent of the vault, the estimate may come |
+
+The trim still takes the time `timer.vault.trim.max.secs` allows. While it
+runs the device can be in maintenance mode, which leaves running
+applications alone and defers configuration changes until the next
+disk-metric cycle after the trim has freed the space.
+
 The two maintenance operations are staggered by default to avoid
 overlap:
 

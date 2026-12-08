@@ -78,6 +78,17 @@ type vaultMgrContext struct {
 	trimCron            string
 	trimMaxSecs         int
 	trimScheduleStarted bool
+	// Pressure-driven trim state, also guarded by trimMu: the cached policy,
+	// the headroom volumemgr last published, and the estimate left after the
+	// last successful trim.
+	trimPolicy         trimPolicy
+	spaceHeadroom      uint64
+	spaceHeadroomKnown bool
+	trimResidual       uint64
+	// trimRunMu serializes the boot, scheduled and pressure-driven trims.
+	trimRunMu sync.Mutex
+	// subVolumeMgrStatus delivers the headroom volumemgr publishes.
+	subVolumeMgrStatus pubsub.Subscription
 
 	// cli options
 	args []string
@@ -91,6 +102,7 @@ func (ctx *vaultMgrContext) refreshTrimConfig() {
 	ctx.trimCron = ctx.globalConfig.GlobalValueString(types.VaultTrimCron)
 	ctx.trimMaxSecs = int(ctx.globalConfig.GlobalValueInt(types.VaultTrimMaxSecs))
 	ctx.trimMu.Unlock()
+	ctx.refreshPressureConfig()
 }
 
 // getTrimConfig returns the cached cron spec and per-run timeout under trimMu.
@@ -361,6 +373,24 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	ctx.subVaultKeyFromController = subVaultKeyFromController
 	subVaultKeyFromController.Activate()
 
+	// Look for the disk space headroom that volumemgr publishes
+	subVolumeMgrStatus, err := ps.NewSubscription(pubsub.SubscriptionOptions{
+		AgentName:     "volumemgr",
+		MyAgentName:   agentName,
+		TopicImpl:     types.VolumeMgrStatus{},
+		Activate:      false,
+		Ctx:           &ctx,
+		CreateHandler: handleVolumeMgrStatusCreate,
+		ModifyHandler: handleVolumeMgrStatusModify,
+		WarningTime:   warningTime,
+		ErrorTime:     errorTime,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx.subVolumeMgrStatus = subVolumeMgrStatus
+	subVolumeMgrStatus.Activate()
+
 	// Pick up debug aka log level before we start real work
 	for !ctx.GCInitialized {
 		log.Functionf("waiting for GCInitialized")
@@ -449,6 +479,8 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 			subGlobalConfig.ProcessChange(change)
 		case change := <-subVaultKeyFromController.MsgChan():
 			subVaultKeyFromController.ProcessChange(change)
+		case change := <-subVolumeMgrStatus.MsgChan():
+			subVolumeMgrStatus.ProcessChange(change)
 		case <-stillRunning.C:
 			ps.StillRunning(agentName, warningTime, errorTime)
 		case <-ctx.ucChan:
@@ -522,6 +554,23 @@ func handleGlobalConfigDelete(ctxArg interface{}, key string,
 	ctx.globalConfig = types.DefaultConfigItemValueMap()
 	ctx.refreshTrimConfig()
 	log.Functionf("handleGlobalConfigDelete done for %s\n", key)
+}
+
+func handleVolumeMgrStatusCreate(ctxArg interface{}, key string,
+	statusArg interface{}) {
+	handleVolumeMgrStatusImpl(ctxArg, key, statusArg)
+}
+
+func handleVolumeMgrStatusModify(ctxArg interface{}, key string,
+	statusArg interface{}, oldStatusArg interface{}) {
+	handleVolumeMgrStatusImpl(ctxArg, key, statusArg)
+}
+
+func handleVolumeMgrStatusImpl(ctxArg interface{}, key string,
+	statusArg interface{}) {
+	ctx := ctxArg.(*vaultMgrContext)
+	status := statusArg.(types.VolumeMgrStatus)
+	ctx.setSpaceHeadroom(status.SpaceHeadroom)
 }
 
 func handleVaultKeyFromControllerCreate(ctxArg interface{}, key string,
@@ -745,16 +794,7 @@ func startPostVaultReconcile(ctx *vaultMgrContext) {
 	_, trimTimeout := ctx.getTrimConfig()
 	log.Notice("Starting post-vault reconcile (vault trim + upgradeconverter)")
 	go func() {
-		ts := types.VaultTrimStatus{LastStartTime: time.Now()}
-		ctx.setTrimStatus(ts)
-		getAndPublishAllVaultStatuses(ctx)
-		if err := handler.TrimVault(trimTimeout); err != nil {
-			log.Errorf("TrimVault failed: %v", err)
-			ts.LastError = err.Error()
-		}
-		ts.LastEndTime = time.Now()
-		ctx.setTrimStatus(ts)
-		getAndPublishAllVaultStatuses(ctx)
+		ctx.runTrim("boot", trimTimeout, true)
 		uc.RunPostVaultHandlers(agentName, ctx.ps, logger, log,
 			ctx.CLIParams().DebugOverride, ctx.ucChan)
 	}()
@@ -784,21 +824,12 @@ func startVaultTrimSchedule(ctx *vaultMgrContext) {
 		var lastFired time.Time
 		for t := range ticker.C {
 			cronSpec, timeout := ctx.getTrimConfig()
-			if cronSpec == "" {
-				continue
-			}
-			if types.CronShouldFire(cronSpec, t, &lastFired) {
+			if cronSpec != "" &&
+				types.CronShouldFire(cronSpec, t, &lastFired) {
 				log.Noticef("startVaultTrimSchedule: scheduled trim starting")
-				ts := types.VaultTrimStatus{LastStartTime: time.Now()}
-				ctx.setTrimStatus(ts)
-				getAndPublishAllVaultStatuses(ctx)
-				if err := handler.TrimVault(timeout); err != nil {
-					log.Errorf("startVaultTrimSchedule: scheduled trim: %v", err)
-					ts.LastError = err.Error()
-				}
-				ts.LastEndTime = time.Now()
-				ctx.setTrimStatus(ts)
-				getAndPublishAllVaultStatuses(ctx)
+				ctx.runTrim("scheduled", timeout, false)
+			} else {
+				ctx.trimUnderPressure(t)
 			}
 		}
 	}()

@@ -132,7 +132,9 @@ encryption.
     vault key is derived at all — no TPM, or a `/persist` filesystem
     other than ext4 or ZFS. Set only for the default vault,
   * `TrimStatus` — outcome of the most recent vault `fstrim`
-    (start/end time and error). Populated on EVE-k ZFS nodes only,
+    (start/end time and error), whichever of the boot, scheduled or
+    on-demand trims ran it; trims never overlap. Populated on EVE-k ZFS
+    nodes only,
   * `ErrorAndTime` — error string when status is `ERROR`.
 * `EncryptedVaultKeyFromDevice` (consumed by `zedagent`, forwarded to
   the controller)
@@ -158,8 +160,10 @@ a key-derivation helper under `pkg/pillar/vault/`, and TPM glue under
 ### Lifecycle / pubsub wiring (`cmd/vaultmgr/vaultmgr.go`)
 
 `Run()` does the standard agentbase init, blocks on
-`wait.WaitForOnboarded()`, subscribes `ConfigItemValueMap` and
-`EncryptedVaultKeyFromController`, blocks on `GCInitialized`, and
+`wait.WaitForOnboarded()`, subscribes `ConfigItemValueMap`,
+`EncryptedVaultKeyFromController` and `VolumeMgrStatus` (only its
+`SpaceHeadroom`, see [Trim on demand](../../../docs/ZFS.md#trim-on-demand)),
+blocks on `GCInitialized`, and
 *then* picks the filesystem handler with `vault.GetHandler(log)`.
 
 `vaultKeyMode()` runs next, reporting the key-derivation mode to try

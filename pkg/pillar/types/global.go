@@ -249,6 +249,19 @@ const (
 	// zvol on EVE-k ZFS nodes. Empty string disables the timer.
 	// Standard 5-field cron syntax; cronValidator enforced.
 	VaultTrimCron GlobalSettingKey = "timer.vault.trim.cron"
+	// VaultTrimPressureInterval is the minimum number of seconds between two
+	// vault fstrims that vaultmgr starts by itself, on EVE-k ZFS nodes, because
+	// blocks the vault filesystem freed are about to use up the disk space that
+	// is not provisioned to volumes. 0 disables these trims.
+	VaultTrimPressureInterval GlobalSettingKey = "timer.vault.trim.pressure.interval"
+	// VaultTrimMinPercent is the share of the vault size, in percent, that
+	// freed-but-untrimmed blocks must reach, and again must grow by since the
+	// previous trim, before a pressure-driven vault fstrim is worth starting.
+	VaultTrimMinPercent GlobalSettingKey = "storage.vault.trim.min.percent"
+	// VaultTrimHeadroomMarginPercent is how close, as a share of the vault size
+	// in percent, freed-but-untrimmed blocks may come to using up the
+	// unprovisioned disk space before a pressure-driven vault fstrim starts.
+	VaultTrimHeadroomMarginPercent GlobalSettingKey = "storage.vault.trim.headroom.margin.percent"
 	// ZFSPoolTrimCron is the cron schedule for periodic zpool trim of the
 	// persist pool on EVE-k ZFS nodes. Empty string disables the timer.
 	ZFSPoolTrimCron GlobalSettingKey = "timer.zfs.pool.trim.cron"
@@ -1239,6 +1252,11 @@ func NewConfigItemSpecMap() ConfigItemSpecMap {
 	configItemSpecMap.AddIntItem(VaultTrimMaxSecs, 30*MinuteInSec, 0, 0xFFFFFFFF)
 	// VaultTrimCron / ZFSPoolTrimCron: weekends at 02:00 / 03:00 (staggered)
 	configItemSpecMap.AddStringItem(VaultTrimCron, "0 2 * * 6,0", cronValidator)
+	// Pressure-driven vault trim: at most hourly, once untrimmed blocks reach
+	// 5% of the vault and are within 5% of it of the unprovisioned space.
+	configItemSpecMap.AddIntItem(VaultTrimPressureInterval, HourInSec, 0, 0xFFFFFFFF)
+	configItemSpecMap.AddIntItem(VaultTrimMinPercent, 5, 1, 100)
+	configItemSpecMap.AddIntItem(VaultTrimHeadroomMarginPercent, 5, 0, 100)
 	configItemSpecMap.AddStringItem(ZFSPoolTrimCron, "0 3 * * 6,0", cronValidator)
 	// ZFSPoolTrimRate: default 1.5 MiB/s per disk, one pass over 1 TB of free
 	// space on a disk in about a week
