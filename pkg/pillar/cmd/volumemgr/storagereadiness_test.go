@@ -19,7 +19,7 @@ const testUnmetCondition = "timed out waiting for the condition (last unmet " +
 func TestVolumeMgrStatusReportsUnmetCondition(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
 	ctx.setStorageReadiness(false, testUnmetCondition)
-	status := ctx.volumeMgrStatus(1024)
+	status := ctx.volumeMgrStatus(diskSpace{remaining: 1024})
 	assert.False(t, status.Initialized)
 	assert.Equal(t, testUnmetCondition, status.UnmetCondition)
 	assert.Equal(t, uint64(1024), status.RemainingSpace)
@@ -28,7 +28,7 @@ func TestVolumeMgrStatusReportsUnmetCondition(t *testing.T) {
 func TestVolumeMgrStatusReportsStorageReady(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
 	ctx.setStorageReadiness(true, "")
-	status := ctx.volumeMgrStatus(1024)
+	status := ctx.volumeMgrStatus(diskSpace{remaining: 1024})
 	assert.True(t, status.Initialized)
 	assert.Empty(t, status.UnmetCondition)
 }
@@ -39,7 +39,7 @@ func TestVolumeMgrStatusReportsStorageReady(t *testing.T) {
 func TestVolumeMgrStatusReportsPendingWait(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
 	ctx.setStorageReadiness(false, storageWaitPending)
-	status := ctx.volumeMgrStatus(1024)
+	status := ctx.volumeMgrStatus(diskSpace{remaining: 1024})
 	assert.False(t, status.Initialized)
 	assert.Equal(t, storageWaitPending, status.UnmetCondition)
 }

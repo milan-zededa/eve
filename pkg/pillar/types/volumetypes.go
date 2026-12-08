@@ -696,6 +696,11 @@ type VolumeMgrStatus struct {
 	// without correlating agent logs.
 	UnmetCondition string
 	RemainingSpace uint64 // In bytes. Takes into account "reserved" for dom0
+	// SpaceHeadroom is what RemainingSpace would be if the dynamic EVE
+	// overhead on /persist were at its configured floor, in bytes. The two
+	// differ by space that is held but not in use, such as vault blocks freed
+	// by the filesystem and not yet trimmed, which is what vaultmgr watches.
+	SpaceHeadroom uint64
 }
 
 // Key :

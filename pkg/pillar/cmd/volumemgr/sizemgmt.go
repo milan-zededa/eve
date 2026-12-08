@@ -11,10 +11,28 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/volumehandlers"
 )
 
+// diskSpace is the outcome of the device disk accounting.
+type diskSpace struct {
+	// remaining is how many bytes remain for volume and content tree usage.
+	remaining uint64
+	// headroom is what remaining would be if the dynamic EVE overhead were
+	// at its configured floor: the part of the disk not provisioned to
+	// volumes and content trees and not reserved for EVE. Space that EVE has
+	// not yet given back (e.g. untrimmed vault blocks) counts against
+	// remaining but not against headroom.
+	headroom uint64
+}
+
 // getRemainingDiskSpace returns how many bytes remain for volume
 // and content tree usage
 // disk usage (latter used if there isn't enough)
 func getRemainingDiskSpace(ctxPtr *volumemgrContext) (uint64, error) {
+	space, err := getDiskSpace(ctxPtr)
+	return space.remaining, err
+}
+
+// getDiskSpace returns both the remaining space and the headroom.
+func getDiskSpace(ctxPtr *volumemgrContext) (diskSpace, error) {
 	reservedAppDiskUsage := reservedContentTreeDiskUsage(ctxPtr)
 
 	pubVolume := ctxPtr.pubVolumeStatus
@@ -33,13 +51,27 @@ func getRemainingDiskSpace(ctxPtr *volumemgrContext) (uint64, error) {
 	if err != nil {
 		err := fmt.Errorf("Failed to get diskUsage for /persist. err: %s", err)
 		log.Error(err)
-		return 0, err
+		return diskSpace{}, err
 	}
-	deviceDiskSize := deviceDiskUsage.Total // This excludes any ZFS reserved space
 	// Subtract the current storage for the volumes and content trees, and
 	// also /persist/newlog. Dom0DiskReservedSize will take into account
 	// the max size for /persist/newlog
 	appDiskUsage := currentAppDiskUsage(ctxPtr)
+	space, err := computeDiskSpace(ctxPtr.globalConfig, deviceDiskUsage,
+		appDiskUsage, reservedAppDiskUsage)
+	if err != nil {
+		log.Errorf("***getRemainingDiskSpace: err: %s", err)
+		return diskSpace{}, err
+	}
+	return space, nil
+}
+
+// computeDiskSpace is the arithmetic of getDiskSpace, kept free of pubsub
+// state so that it can be tested on its own.
+func computeDiskSpace(globalConfig *types.ConfigItemValueMap,
+	deviceDiskUsage *types.UsageStat, appDiskUsage,
+	reservedAppDiskUsage uint64) (diskSpace, error) {
+	deviceDiskSize := deviceDiskUsage.Total // This excludes any ZFS reserved space
 	var usedByDom0 uint64
 	if deviceDiskUsage.Used < appDiskUsage {
 		// The appDiskUsage could be several minutes old hence stale
@@ -48,26 +80,32 @@ func getRemainingDiskSpace(ctxPtr *volumemgrContext) (uint64, error) {
 	} else {
 		usedByDom0 = deviceDiskUsage.Used - appDiskUsage
 	}
-	diskReservedForDom0 := diskmetrics.Dom0DiskReservedSize(log, ctxPtr.globalConfig, deviceDiskSize, usedByDom0)
-	var allowedDeviceDiskSize uint64
+	diskReservedForDom0 := diskmetrics.Dom0DiskReservedSize(log, globalConfig, deviceDiskSize, usedByDom0)
 	if deviceDiskSize < diskReservedForDom0 {
-		err = fmt.Errorf("Total Disk Size(%d) <=  diskReservedForDom0(%d)",
+		return diskSpace{}, fmt.Errorf("Total Disk Size(%d) <=  diskReservedForDom0(%d)",
 			deviceDiskSize, diskReservedForDom0)
-		log.Errorf("***getRemainingDiskSpace: err: %s", err)
-		return uint64(0), err
 	}
-	allowedDeviceDiskSize = deviceDiskSize - diskReservedForDom0
+	allowedDeviceDiskSize := deviceDiskSize - diskReservedForDom0
 	log.Noticef("getRemainingDiskSpace device total %d used %d free %d, allowed %d reservedAppDiskUsage %d",
 		deviceDiskUsage.Total, deviceDiskUsage.Used, deviceDiskUsage.Free,
 		allowedDeviceDiskSize, reservedAppDiskUsage)
+
+	var space diskSpace
 	if allowedDeviceDiskSize < reservedAppDiskUsage {
 		log.Noticef("getRemainingDiskSpace: ZERO")
-		return 0, nil
 	} else {
-		log.Noticef("getRemainingDiskSpace: %d",
-			allowedDeviceDiskSize-reservedAppDiskUsage)
-		return allowedDeviceDiskSize - reservedAppDiskUsage, nil
+		space.remaining = allowedDeviceDiskSize - reservedAppDiskUsage
+		log.Noticef("getRemainingDiskSpace: %d", space.remaining)
 	}
+
+	// Same arithmetic with the dynamic overhead taken as zero, which leaves
+	// only the configured floor (newlog quota plus the static dom0 share).
+	floorReservedForDom0 := diskmetrics.Dom0DiskReservedSize(log, globalConfig, deviceDiskSize, 0)
+	if deviceDiskSize > floorReservedForDom0 &&
+		deviceDiskSize-floorReservedForDom0 > reservedAppDiskUsage {
+		space.headroom = deviceDiskSize - floorReservedForDom0 - reservedAppDiskUsage
+	}
+	return space, nil
 }
 
 // reservedContentTreeDiskUsage returns the disk space used by the blobs of

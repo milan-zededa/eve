@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/lf-edge/eve/pkg/pillar/base"
+	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	uuid "github.com/satori/go.uuid"
@@ -72,5 +73,62 @@ func TestReservedContentTreeDiskUsageCountsSharedBlobsOnce(t *testing.T) {
 
 	if got := reservedContentTreeDiskUsage(ctx); got != expectedSize {
 		t.Errorf("reservedContentTreeDiskUsage() = %d, want %d", got, expectedSize)
+	}
+}
+
+// Blocks the vault filesystem freed but ZFS still counts show up in
+// UsageStat.Used and nowhere in appDiskUsage, so they are charged as EVE
+// overhead. They must exhaust RemainingSpace without touching SpaceHeadroom,
+// which is the figure vaultmgr compares them against.
+func TestComputeDiskSpaceUntrimmedBlocksOnlyCostRemaining(t *testing.T) {
+	log = base.NewSourceLogObject(logrus.StandardLogger(), "test-volumemgr", 0)
+	gc := types.DefaultConfigItemValueMap()
+
+	const (
+		total    = uint64(12 << 40)
+		reserved = uint64(10 << 40)
+		appUsage = uint64(4 << 40)
+		realEVE  = uint64(10 << 30)
+	)
+	floor := diskmetrics.Dom0DiskReservedSize(log, gc, total, 0)
+	wantHeadroom := total - floor - reserved
+
+	clean, err := computeDiskSpace(gc, &types.UsageStat{
+		Total: total, Used: appUsage + realEVE}, appUsage, reserved)
+	if err != nil {
+		t.Fatalf("computeDiskSpace: %v", err)
+	}
+	if clean.remaining == 0 {
+		t.Fatalf("remaining is 0 without untrimmed blocks")
+	}
+
+	ghosts := wantHeadroom
+	dirty, err := computeDiskSpace(gc, &types.UsageStat{
+		Total: total, Used: appUsage + realEVE + ghosts}, appUsage, reserved)
+	if err != nil {
+		t.Fatalf("computeDiskSpace: %v", err)
+	}
+	if dirty.remaining != 0 {
+		t.Errorf("remaining = %d with %d untrimmed bytes, want 0", dirty.remaining, ghosts)
+	}
+	if dirty.headroom != wantHeadroom || clean.headroom != wantHeadroom {
+		t.Errorf("headroom = %d / %d, want %d regardless of untrimmed blocks",
+			clean.headroom, dirty.headroom, wantHeadroom)
+	}
+}
+
+// Provisioning more than the disk can hold leaves no headroom rather than
+// wrapping around.
+func TestComputeDiskSpaceHeadroomClampsAtZero(t *testing.T) {
+	log = base.NewSourceLogObject(logrus.StandardLogger(), "test-volumemgr", 0)
+	gc := types.DefaultConfigItemValueMap()
+	total := uint64(1 << 40)
+	got, err := computeDiskSpace(gc, &types.UsageStat{Total: total, Used: 1 << 30},
+		0, total)
+	if err != nil {
+		t.Fatalf("computeDiskSpace: %v", err)
+	}
+	if got.headroom != 0 || got.remaining != 0 {
+		t.Errorf("got remaining %d headroom %d, want both 0", got.remaining, got.headroom)
 	}
 }
