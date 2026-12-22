@@ -330,6 +330,241 @@ ARTIFACTS_DIR="/home/${GH_USERNAME}/artifacts"
 # inside the VM.
 ENV_CONTENT="EVETEST_BROKER_ADDRESS=${BROKER_ADDRESS}\nEVETEST_COLLECT_ARTIFACTS=${ARTIFACTS_DIR}\nEVETEST_SUITE_MAX_FAILURES=-1\nEVETEST_LOG_LEVEL=debug"
 
+# ----- the unprivileged sandbox user for code of pull requests --------------
+# A job that runs such code does it as the "evetest" user (no sudo, not in the
+# docker group, no credentials) against that user's own rootless Docker daemon,
+# instead of as ${GH_USERNAME}, who has sudo and the root Docker daemon.
+# evetest-reset gives each job a clean daemon and home, evetest-run starts a
+# command with a clean environment, evetest-collect copies its artifacts out
+# without following links. The files go into the cloud-init base64
+# encoded, so that nothing in them is expanded by this shell.
+b64() { base64 | tr -d '\n'; }
+EVETEST_RESET_B64="$(b64 <<'SANDBOX_EOF'
+#!/bin/bash
+# Wipe the state of the unprivileged evetest user and restart its rootless
+# Docker daemon, or only stop it with --no-start. Run it as root (the runner
+# user may sudo it) before and after each job that runs a pull request's
+# code, so nothing carries over from one to the next.
+set -eu
+U=evetest
+HOME_DIR=/home/$U
+UID_N=$(id -u "$U")
+RUN_DIR=/run/user/$UID_N
+ARTIFACTS_DIR=/var/lib/evetest-artifacts
+
+systemctl stop "user@$UID_N.service" 2>/dev/null || true
+pkill -KILL -u "$U" 2>/dev/null || true
+for _ in $(seq 1 30); do pgrep -u "$U" >/dev/null || break; sleep 1; done
+
+# Nothing of the user stays around outside of its home either: the shared
+# temporary directories and the SysV IPC objects.
+find /tmp /var/tmp /dev/shm -xdev -user "$U" -delete 2>/dev/null || true
+for kind in m q s; do
+  ipcs "-$kind" | awk -v u="$U" '$3 == u { print $2 }' | xargs -r -n1 ipcrm "-$kind" 2>/dev/null || true
+done
+
+find "$HOME_DIR" -mindepth 1 -delete
+install -d -m 750 -o "$U" -g "$U" "$HOME_DIR/.config/docker" "$HOME_DIR/work"
+
+# Where evetest collects the artifacts of a run: outside the home, which
+# evetest-collect copies them out of.
+install -d -m 755 -o "$U" -g "$U" "$ARTIFACTS_DIR"
+find "$ARTIFACTS_DIR" -mindepth 1 -delete
+
+# The registry mirrors and DNS servers of the VM's own daemon, nothing else:
+# in particular no credentials, ~/.docker/config.json stays absent.
+if [ -f /etc/docker/daemon.json ]; then
+  jq '{"registry-mirrors": (."registry-mirrors" // []),
+       "insecure-registries": (."insecure-registries" // []),
+       "dns": (.dns // [])}' /etc/docker/daemon.json \
+    > "$HOME_DIR/.config/docker/daemon.json"
+  chown "$U:$U" "$HOME_DIR/.config/docker/daemon.json"
+fi
+
+[ "${1:-}" = "--no-start" ] && exit 0
+systemctl start "user@$UID_N.service"
+for _ in $(seq 1 30); do [ -S "$RUN_DIR/bus" ] && break; sleep 1; done
+runuser -u "$U" -- env "XDG_RUNTIME_DIR=$RUN_DIR" \
+  systemctl --user start evetest-docker.service
+for _ in $(seq 1 60); do
+  [ -S "$RUN_DIR/docker.sock" ] && exit 0
+  sleep 1
+done
+echo "the rootless Docker of $U did not start" >&2
+exit 1
+SANDBOX_EOF
+)"
+EVETEST_RUN_B64="$(b64 <<'SANDBOX_EOF'
+#!/bin/sh
+# Run a command as the evetest user with a clean environment: only what is
+# set here plus the NAME=value arguments in front of the command. As the
+# runner user:
+#   sudo -n -u evetest /usr/local/bin/evetest-run [NAME=value ...] command [args]
+UID_N=$(id -u evetest)
+exec env -i \
+  HOME=/home/evetest USER=evetest LOGNAME=evetest \
+  PATH=/usr/local/bin:/usr/bin:/bin \
+  XDG_RUNTIME_DIR="/run/user/$UID_N" \
+  DOCKER_HOST="unix:///run/user/$UID_N/docker.sock" \
+  "$@"
+SANDBOX_EOF
+)"
+EVETEST_COLLECT_B64="$(b64 <<'SANDBOX_EOF'
+#!/usr/bin/python3
+# Copy the artifacts that the unprivileged evetest user wrote into a directory
+# of the invoking user, without ever following a link the sandbox could have
+# planted: every path component is opened relative to its parent with
+# O_NOFOLLOW, so renaming a directory or swapping it for a symlink cannot
+# redirect the copy, and only regular files and directories are copied. Run as
+# root (the runner user may sudo it):
+#   sudo -n evetest-collect [--stop] (SUBDIR|.) DEST
+# SUBDIR names one directory of /var/lib/evetest-artifacts (or . for all of it)
+# and DEST is an existing directory of the caller outside of it. --stop first
+# stops the sandbox, so that the copy is complete. Files of the same name are
+# overwritten, except the ones that the runner writes itself (RESERVED).
+import os
+import re
+import stat
+import subprocess
+import sys
+
+SRC = "/var/lib/evetest-artifacts"
+USER = "evetest"
+RESERVED = {
+    "live-investigation.md", "live-investigation-related.md",
+    "live-investigation.log", "live-ledger.md", "pr.diff", "pr-vendored.txt",
+    "claude-analysis.md",
+}
+MAX_DEPTH = 32
+MAX_BYTES = 10 * 1024 ** 3
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+total = 0
+
+
+def die(msg):
+    sys.exit("evetest-collect: " + msg)
+
+
+def open_dir(name, parent):
+    return os.open(name, DIR_FLAGS, dir_fd=parent)
+
+
+def copy_tree(src_fd, dst_fd, uid, gid, depth):
+    global total
+    if depth > MAX_DEPTH:
+        return
+    for name in os.listdir(src_fd):
+        if name in RESERVED:
+            continue
+        try:
+            st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                sfd = open_dir(name, src_fd)
+                try:
+                    created = False
+                    try:
+                        os.mkdir(name, 0o755, dir_fd=dst_fd)
+                        created = True
+                    except FileExistsError:
+                        pass
+                    dfd = open_dir(name, dst_fd)
+                    try:
+                        if created:
+                            os.fchown(dfd, uid, gid)
+                        copy_tree(sfd, dfd, uid, gid, depth + 1)
+                    finally:
+                        os.close(dfd)
+                finally:
+                    os.close(sfd)
+            elif stat.S_ISREG(st.st_mode):
+                sfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_fd)
+                try:
+                    if not stat.S_ISREG(os.fstat(sfd).st_mode):
+                        continue
+                    dfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                  0o644, dir_fd=dst_fd)
+                    try:
+                        if not stat.S_ISREG(os.fstat(dfd).st_mode):
+                            continue
+                        os.ftruncate(dfd, 0)
+                        os.fchown(dfd, uid, gid)
+                        while total < MAX_BYTES:
+                            chunk = os.read(sfd, 1 << 20)
+                            if not chunk:
+                                break
+                            os.write(dfd, chunk)
+                            total += len(chunk)
+                    finally:
+                        os.close(dfd)
+                finally:
+                    os.close(sfd)
+        except OSError as e:
+            print("evetest-collect: skipped %s: %s" % (name, e), file=sys.stderr)
+
+
+def main():
+    args = sys.argv[1:]
+    stop = args[:1] == ["--stop"]
+    if stop:
+        args = args[1:]
+    if len(args) != 2:
+        die("usage: evetest-collect [--stop] (SUBDIR|.) DEST")
+    sub, dest = args
+    if sub != "." and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", sub):
+        die("bad SUBDIR")
+    uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    if stop:
+        n = subprocess.run(["id", "-u", USER], capture_output=True, text=True).stdout.strip()
+        subprocess.run(["systemctl", "stop", "user@%s.service" % n], check=False)
+        subprocess.run(["pkill", "-KILL", "-u", USER], check=False)
+        subprocess.run(["sh", "-c", "for i in $(seq 1 30); do pgrep -u %s >/dev/null || exit 0; sleep 1; done" % USER],
+                       check=False)
+    dst_fd = os.open(dest, DIR_FLAGS)
+    if os.fstat(dst_fd).st_uid != uid:
+        die("DEST is not owned by the caller")
+    src_fd = os.open(SRC, DIR_FLAGS)
+    if sub != ".":
+        src_fd = open_dir(sub, src_fd)
+    if os.fstat(src_fd).st_dev == os.fstat(dst_fd).st_dev and os.fstat(src_fd).st_ino == os.fstat(dst_fd).st_ino:
+        die("SUBDIR and DEST are the same directory")
+    copy_tree(src_fd, dst_fd, uid, gid, 0)
+
+
+main()
+SANDBOX_EOF
+)"
+EVETEST_UNIT_B64="$(b64 <<'SANDBOX_EOF'
+[Unit]
+Description=Docker Application Container Engine (Rootless, evetest sandbox)
+Documentation=https://docs.docker.com/go/rootless/
+
+[Service]
+Environment=PATH=/usr/bin:/sbin:/usr/sbin:/bin
+ExecStart=/usr/bin/dockerd-rootless.sh
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutSec=0
+RestartSec=2
+Restart=on-failure
+StartLimitBurst=3
+StartLimitInterval=60s
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+Delegate=yes
+Type=notify
+NotifyAccess=all
+KillMode=mixed
+SANDBOX_EOF
+)"
+EVETEST_DELEGATE_B64="$(b64 <<'SANDBOX_EOF'
+[Service]
+Delegate=cpu cpuset io memory pids
+SANDBOX_EOF
+)"
+EVETEST_SUDOERS_B64="$(printf '%s ALL=(evetest) NOPASSWD: ALL\n%s ALL=(root) NOPASSWD: /usr/local/bin/evetest-reset\n%s ALL=(root) NOPASSWD: /usr/local/bin/evetest-collect\n' \
+    "$GH_USERNAME" "$GH_USERNAME" "$GH_USERNAME" | b64)"
+
 cat > "$CLOUDINIT_FILE" <<EOF
 #cloud-config
 ssh_pwauth: false
@@ -358,6 +593,32 @@ write_files:
     owner: ${GH_USERNAME}:${GH_USERNAME}
     content: ${DOCKER_CONFIG_JSON_B64}
     defer: true
+  - path: /usr/local/bin/evetest-reset
+    encoding: b64
+    permissions: '0755'
+    content: ${EVETEST_RESET_B64}
+  - path: /usr/local/bin/evetest-run
+    encoding: b64
+    permissions: '0755'
+    content: ${EVETEST_RUN_B64}
+  - path: /usr/local/bin/evetest-collect
+    encoding: b64
+    permissions: '0755'
+    content: ${EVETEST_COLLECT_B64}
+  # User unit of the rootless Docker daemon, started by evetest-reset, not at
+  # boot, and the cgroup controllers delegated to user services.
+  - path: /etc/systemd/user/evetest-docker.service
+    encoding: b64
+    permissions: '0644'
+    content: ${EVETEST_UNIT_B64}
+  - path: /etc/systemd/system/user@.service.d/delegate.conf
+    encoding: b64
+    permissions: '0644'
+    content: ${EVETEST_DELEGATE_B64}
+  - path: /etc/sudoers.d/evetest-sandbox
+    encoding: b64
+    permissions: '0440'
+    content: ${EVETEST_SUDOERS_B64}
 
 packages:
   # qemu-guest-agent lets the PVE host query the VM (e.g. its LAN IP via
@@ -373,6 +634,10 @@ packages:
   # to fetch a PR's diff) -- available directly from Ubuntu's own universe
   # repo, no custom apt source needed.
   - gh
+  # Rootless Docker of the evetest sandbox user (docker-ce-rootless-extras
+  # comes with get.docker.com below).
+  - uidmap
+  - slirp4netns
 
 package_update: false
 package_upgrade: false
@@ -396,6 +661,12 @@ runcmd:
   - chown ${GH_USERNAME}:${GH_USERNAME} ${ARTIFACTS_DIR}
   - [sh, -c, "curl -fsSL https://get.docker.com | sh"]
   - usermod -aG docker ${GH_USERNAME}
+  # The sandbox user: no sudo, not in the docker group.
+  - useradd -m -u 1500 -s /bin/bash evetest
+  - chmod 750 /home/evetest
+  - loginctl enable-linger evetest
+  - systemctl daemon-reload
+  - visudo -cf /etc/sudoers.d/evetest-sandbox
   # Installed as ${GH_USERNAME} (its shell-script installer writes to
   # ~/.local/bin), then symlinked into /usr/local/bin -- the GitHub Actions
   # runner service doesn't source that user's ~/.bashrc, so a per-user PATH
